@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Gateway verify (release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 四个业务服务的源码路径依赖：先 checkout 到仓库内 .deps/，
+      # 再软链到 $GITHUB_WORKSPACE/../（checkout 本身不允许越界到 workspace 外）。
+      - name: 拉取 path 依赖仓库
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-contracts
+          path: .deps/drafftink-contracts
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-id
+          path: .deps/drafftink-id
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-admin
+          path: .deps/drafftink-admin
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-examgen
+          path: .deps/drafftink-examgen
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-netdisk
+          path: .deps/drafftink-netdisk
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 建立 path 依赖软链
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/.."
+          for repo in drafftink-contracts drafftink-id drafftink-admin drafftink-examgen drafftink-netdisk; do
+            ln -sfn "$GITHUB_WORKSPACE/.deps/$repo" "$GITHUB_WORKSPACE/../$repo"
+          done
+
+      - name: 安装 Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drafftink-gateway -> target
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（release，零警告）
+        run: cargo clippy --all-targets --release -- -D warnings
+
+      - name: 测试（release）
+        run: cargo test --release
+
+      - name: 构建（release）
+        run: cargo build --release

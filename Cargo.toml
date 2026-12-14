@@ -1,0 +1,18 @@
+[package]
+name = "drafftink-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "四合一网关：在单一 axum 进程内聚合 id / admin / sharing / drive 四个模块"
+
+[dependencies]
+# 四个业务服务的组装逻辑都抽成了 build_router，网关只做进程内聚合。
+drafftink-id = { path = "../drafftink-id" }
+admin-api = { path = "../drafftink-admin/crates/admin-api" }
+item-api = { path = "../drafftink-examgen/crates/item-api" }
+netdisk-api = { path = "../drafftink-netdisk/crates/netdisk-api" }
+axum = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
