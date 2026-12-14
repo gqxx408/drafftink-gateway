@@ -33,8 +33,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let admin_router = admin_api::build_router_for_gateway(&admin_api::Config::from_env()?)?;
 
     tracing::info!("组装题库模块 (sharing)");
-    let sharing_router =
-        item_api::build_router_for_gateway(&item_api::Config::from_env()?).await?;
+    let sharing_router = item_api::build_router_for_gateway(&item_api::Config::from_env()?).await?;
 
     tracing::info!("组装网盘模块 (drive)");
     let drive_router =
