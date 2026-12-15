@@ -1,7 +1,8 @@
 # 四合一网关容器（podman / docker 兼容）。
 #
-# 构建上下文是 gateway 仓库本身，四个 path 依赖仓库通过 additional_contexts 注入：
-#   drafftink-id / drafftink-admin / drafftink-examgen / drafftink-netdisk
+# 构建上下文是 gateway 仓库本身，五个 path 依赖仓库通过 additional_contexts 注入：
+#   drafftink-contracts（间接依赖）/ drafftink-id / drafftink-admin /
+#   drafftink-examgen / drafftink-netdisk
 # 用 podman-compose（或 docker compose）时见 docker-compose.yml；
 # 纯 podman build 示例见 README。
 #
@@ -23,6 +24,8 @@ COPY --from=idcontext . /src/drafftink-id
 COPY --from=admincontext . /src/drafftink-admin
 COPY --from=sharingcontext . /src/drafftink-examgen
 COPY --from=drivecontext . /src/drafftink-netdisk
+# contracts 是四个服务的间接依赖（各自 Cargo.toml 用 ../drafftink-contracts）。
+COPY --from=contractscontext . /src/drafftink-contracts
 COPY . /src/drafftink-gateway
 
 # --locked：Cargo.lock 随仓库提交，保证可复现构建。

@@ -36,7 +36,7 @@ cargo test --release
 
 ## Podman 容器部署
 
-镜像只有一个二进制，但**构建时需要四个 path 依赖仓库的源码**（`Cargo.toml` 用 `../drafftink-*`）。通过 `--build-context` / Compose `additional_contexts` 注入，无需改网关的 Cargo.toml。
+镜像只有一个二进制，但**构建时需要五个 path 依赖仓库的源码**（`Cargo.toml` 用 `../drafftink-*`：contracts 是四个服务的间接依赖，其余四个是直接依赖）。通过 `--build-context` / Compose `additional_contexts` 注入，无需改网关的 Cargo.toml。
 
 ### 方式一：Compose（推荐，含 PG / Redis / Silo）
 
@@ -57,6 +57,7 @@ curl http://localhost:8080/health
 ```bash
 podman build -t drafftink-gateway:latest \
   -f drafftink-gateway/Containerfile \
+  --build-context contractscontext=./drafftink-contracts \
   --build-context idcontext=./drafftink-id \
   --build-context admincontext=./drafftink-admin \
   --build-context sharingcontext=./drafftink-examgen \

@@ -80,8 +80,10 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-      # 四个 path 依赖仓库作为独立构建上下文注入，Containerfile 里 COPY --from=<name>。
+      # 五个 path 依赖仓库作为独立构建上下文注入（contracts 是间接依赖），
+      # Containerfile 里 COPY --from=<name>。
       additional_contexts:
+        contractscontext: ../drafftink-contracts
         idcontext: ../drafftink-id
         admincontext: ../drafftink-admin
         sharingcontext: ../drafftink-examgen

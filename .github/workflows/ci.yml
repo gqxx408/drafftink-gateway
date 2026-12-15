@@ -99,6 +99,12 @@ jobs:
       - name: 拉取 path 依赖仓库（供镜像构建上下文）
         uses: actions/checkout@v4
         with:
+          repository: gqxx408/drafftink-contracts
+          path: .deps/drafftink-contracts
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           repository: gqxx408/drafftink-id
           path: .deps/drafftink-id
           fetch-depth: 1
@@ -126,6 +132,7 @@ jobs:
         run: |
           docker build \
             -f Containerfile \
+            --build-context contractscontext=.deps/drafftink-contracts \
             --build-context idcontext=.deps/drafftink-id \
             --build-context admincontext=.deps/drafftink-admin \
             --build-context sharingcontext=.deps/drafftink-examgen \
