@@ -38,7 +38,7 @@ RUN groupadd --system gateway \
     && mkdir -p /data/id /data/admin /data/netdisk /data/drive-keys \
     && chown -R gateway:gateway /data
 
-COPY --from=builder /src/target/release/drafftink-gateway /usr/local/bin/drafftink-gateway
+COPY --from=builder /src/drafftink-gateway/target/release/drafftink-gateway /usr/local/bin/drafftink-gateway
 
 USER gateway
 WORKDIR /data
