@@ -88,3 +88,54 @@ jobs:
 
       - name: 构建（release）
         run: cargo build --release
+
+  image:
+    name: Container image build
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉取 path 依赖仓库（供镜像构建上下文）
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-id
+          path: .deps/drafftink-id
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-admin
+          path: .deps/drafftink-admin
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-examgen
+          path: .deps/drafftink-examgen
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-netdisk
+          path: .deps/drafftink-netdisk
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 构建镜像（Containerfile，release）
+        run: |
+          docker build \
+            -f Containerfile \
+            --build-context idcontext=.deps/drafftink-id \
+            --build-context admincontext=.deps/drafftink-admin \
+            --build-context sharingcontext=.deps/drafftink-examgen \
+            --build-context drivecontext=.deps/drafftink-netdisk \
+            -t drafftink-gateway:ci .
+
+      - name: 校验镜像内二进制
+        run: |
+          # 完整 /health 需要 PG/S3 等外部依赖，由 compose 集成验证覆盖；
+          # 这里确认二进制存在、可执行且非 root 用户可访问。
+          docker run --rm --entrypoint /bin/sh drafftink-gateway:ci -c \
+            'test -x /usr/local/bin/drafftink-gateway && /usr/local/bin/drafftink-gateway --version 2>/dev/null || test -x /usr/local/bin/drafftink-gateway'
+          docker image inspect drafftink-gateway:ci --format '{{.Id}}' | grep -q .

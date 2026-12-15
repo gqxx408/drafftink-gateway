@@ -1,0 +1,133 @@
+# 四合一网关 + 外部依赖（PostgreSQL / Redis / Silo）的 podman-compose 部署。
+# 用法：podman-compose up -d --build   或   docker compose up -d --build
+#
+# 必填环境变量（建议放 .env，切勿提交）：
+#   SHARING_L3_KEY_B64   题库 L3 密钥（base64 32 字节）
+#   SILO_ACCESS_KEY / SILO_SECRET_KEY  Silo 对象存储凭据
+# 生产环境还应覆盖所有 POSTGRES_PASSWORD / SILO_ROOT_PASSWORD。
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-drafftink}
+      POSTGRES_USER: ${POSTGRES_USER:-drafftink}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-drafftink} -d ${POSTGRES_DB:-drafftink}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  silo:
+    image: ${SILO_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - silodata:/data
+
+  silo-init:
+    image: ${SILO_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      mcli alias set local http://silo:9000 "$$SILO_ROOT_USER" "$$SILO_ROOT_PASSWORD" &&
+      mcli mb --ignore-existing local/$$SILO_BUCKET
+    environment:
+      SILO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+      SILO_BUCKET: ${SILO_BUCKET:-drafftink}
+    depends_on:
+      - silo
+
+  # 题库 schema 由 psql 按文件名顺序执行（item-storage-pg 不含自动迁移）。
+  sharing-migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - ../drafftink-examgen/crates/item-storage-pg/migrations:/migrations:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      set -eu
+      for f in $$(ls /migrations/*.sql | sort); do
+        echo "applying $$f"
+        psql -h postgres -U ${POSTGRES_USER:-drafftink} -d ${POSTGRES_DB:-drafftink} \
+          -v ON_ERROR_STOP=1 -f "$$f" >/dev/null
+      done
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Containerfile
+      # 四个 path 依赖仓库作为独立构建上下文注入，Containerfile 里 COPY --from=<name>。
+      additional_contexts:
+        idcontext: ../drafftink-id
+        admincontext: ../drafftink-admin
+        sharingcontext: ../drafftink-examgen
+        drivecontext: ../drafftink-netdisk
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      silo-init:
+        condition: service_completed_successfully
+      sharing-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      GATEWAY_BIND: 0.0.0.0:8080
+      # id（签发中心；首次启动自动生成 RS256 密钥到 /data/id）
+      ID_ALLOWED_AUDIENCES: ${ID_ALLOWED_AUDIENCES:-id,im,drive,homework,mistakes,whiteboard,admin,sharing}
+      ID_SEED_USERNAME: ${ID_SEED_USERNAME:-}
+      ID_SEED_PASSWORD: ${ID_SEED_PASSWORD:-}
+      # 题库（JWKS 指向同进程 id 模块；L3 密钥必填）
+      SHARING_DATABASE_URL: postgres://${POSTGRES_USER:-drafftink}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-drafftink}
+      SHARING_ID_JWKS_URL: ${SHARING_ID_JWKS_URL:-http://127.0.0.1:8080/.well-known/jwks.json}
+      SHARING_ID_BASE_URL: ${SHARING_ID_BASE_URL:-http://127.0.0.1:8080}
+      SHARING_L3_KEY_B64: ${SHARING_L3_KEY_B64:?SHARING_L3_KEY_B64 必须设置（base64 32 字节）}
+      # 网盘（PG + Redis + Silo + 独立 L3+ 密钥环；netdisk 自动建表）
+      DATABASE_URL: postgres://${POSTGRES_USER:-drafftink}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-drafftink}
+      NETDISK_REDIS_URL: redis://redis:6379
+      NETDISK_MIGRATE: "1"
+      SILO_ENDPOINT_HOST: http://silo:9000
+      SILO_BUCKET: ${SILO_BUCKET:-drafftink}
+      SILO_ACCESS_KEY: ${SILO_ACCESS_KEY:?SILO_ACCESS_KEY 必须设置}
+      SILO_SECRET_KEY: ${SILO_SECRET_KEY:?SILO_SECRET_KEY 必须设置}
+    volumes:
+      # 持久化身份密钥环、两个 SQLite 库与网盘独立密钥环；丢失会导致历史 token 失效。
+      - gateway-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/health | grep -q '\"status\":\"ok\"'"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  pgdata:
+  redisdata:
+  silodata:
+  gateway-data:

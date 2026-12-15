@@ -34,4 +34,46 @@ cargo clippy --all-targets --release -- -D warnings
 cargo test --release
 ```
 
-从旧的四进程迁移：停止四个服务 → 用同一套环境变量启动网关 → 客户端 API 地址统一指向 `GATEWAY_BIND`（路径不变）。回滚只需停网关、按原样重启四个独立服务，数据与密钥环完全共用。
+## Podman 容器部署
+
+镜像只有一个二进制，但**构建时需要四个 path 依赖仓库的源码**（`Cargo.toml` 用 `../drafftink-*`）。通过 `--build-context` / Compose `additional_contexts` 注入，无需改网关的 Cargo.toml。
+
+### 方式一：Compose（推荐，含 PG / Redis / Silo）
+
+```bash
+# 必填：题库 L3 密钥（32 字节 base64）与 Silo 凭据
+export SHARING_L3_KEY_B64="$(openssl rand -base64 32)"
+export SILO_ACCESS_KEY=minioadmin SILO_SECRET_KEY=change-me-long-password
+podman-compose up -d --build      # 或 docker compose up -d --build
+curl http://localhost:8080/health
+```
+
+`docker-compose.yml` 会自动：起 PG/Redis/Silo → 按序跑题库 schema 迁移 → 构建并启动网关。数据、RS256 密钥环、网盘独立 KEK 都持久化在 `gateway-data` 卷。
+
+### 方式二：纯 podman build
+
+先生成 L3 密钥，然后：
+
+```bash
+podman build -t drafftink-gateway:latest \
+  -f drafftink-gateway/Containerfile \
+  --build-context idcontext=./drafftink-id \
+  --build-context admincontext=./drafftink-admin \
+  --build-context sharingcontext=./drafftink-examgen \
+  --build-context drivecontext=./drafftink-netdisk \
+  ./drafftink-gateway
+
+podman run --rm -p 8080:8080 \
+  -v gateway-data:/data \
+  -e SHARING_L3_KEY_B64 -e DATABASE_URL -e SILO_ENDPOINT_HOST \
+  -e SILO_BUCKET -e SILO_ACCESS_KEY -e SILO_SECRET_KEY \
+  drafftink-gateway:latest
+```
+
+各外部仓库根目录的 `.containerignore` 会在构建时排除 `target/`、`.git/`，避免把数 GB 产物送进 context。
+
+### 首次启动说明
+
+id 模块首次运行会在 `/data/id` 自动生成 RS256 密钥环（`current.pk8`），随后 admin / 网盘复用同一把密钥验签。**必须持久化 `/data`**：密钥丢失会让所有已签发 token 失效。题库 L3 密钥由运维注入，容器不会自行生成（安全设计）。
+
+从旧的四进程迁移：停止四个服务 → 用同一套环境变量启动容器 → 客户端 API 地址统一指向容器映射端口（路径不变）。回滚只需停容器、按原样重启四个独立服务，数据与密钥环完全共用。
