@@ -16,6 +16,15 @@ const DEFAULT_INTERVAL_SECS: u64 = 5;
 const DEFAULT_ADMIN_URL: &str = "http://127.0.0.1:8080";
 const DEFAULT_BATCH_LIMIT: usize = 100;
 
+/// P3 质量分回流链路：quickmark outbox（grade.updated）→ examgen `item-stats/ingest`。
+#[derive(Clone, Debug)]
+pub struct QualityRelayConfig {
+    pub quickmark_url: String,
+    pub examgen_url: String,
+    pub quickmark_token: String,
+    pub examgen_token: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     pub admin_url: String,
@@ -24,13 +33,36 @@ pub struct RelayConfig {
     pub homework_token: String,
     pub interval: Duration,
     pub batch_limit: usize,
+    pub quality: Option<QualityRelayConfig>,
 }
 
-/// 未配置 `EVENT_RELAY_HOMEWORK_URL` 时返回 `None`（网关保持纯聚合行为）。
+/// P1（grade.published → homework）与 P3（grade.updated → examgen）至少一条配置齐全才启用。
 pub fn from_env() -> Option<RelayConfig> {
-    let homework_url = env_nonempty("EVENT_RELAY_HOMEWORK_URL")?;
-    let admin_token = env_nonempty("EVENT_RELAY_ADMIN_TOKEN")?;
-    let homework_token = env_nonempty("EVENT_RELAY_HOMEWORK_TOKEN")?;
+    let p1 = match (
+        env_nonempty("EVENT_RELAY_HOMEWORK_URL"),
+        env_nonempty("EVENT_RELAY_ADMIN_TOKEN"),
+        env_nonempty("EVENT_RELAY_HOMEWORK_TOKEN"),
+    ) {
+        (Some(hw), Some(at), Some(ht)) => (hw, at, ht),
+        _ => (String::new(), String::new(), String::new()),
+    };
+    let quality = match (
+        env_nonempty("EVENT_RELAY_QUICKMARK_URL"),
+        env_nonempty("EVENT_RELAY_EXAMGEN_URL"),
+        env_nonempty("EVENT_RELAY_QUICKMARK_TOKEN"),
+        env_nonempty("EVENT_RELAY_EXAMGEN_TOKEN"),
+    ) {
+        (Some(qm), Some(eg), Some(qt), Some(et)) => Some(QualityRelayConfig {
+            quickmark_url: qm.trim_end_matches('/').to_owned(),
+            examgen_url: eg.trim_end_matches('/').to_owned(),
+            quickmark_token: qt,
+            examgen_token: et,
+        }),
+        _ => None,
+    };
+    if p1.0.is_empty() && quality.is_none() {
+        return None;
+    }
     let interval_secs = env_nonempty("EVENT_RELAY_INTERVAL_SECS")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(DEFAULT_INTERVAL_SECS);
@@ -42,11 +74,12 @@ pub fn from_env() -> Option<RelayConfig> {
             .unwrap_or_else(|| DEFAULT_ADMIN_URL.to_string())
             .trim_end_matches('/')
             .to_owned(),
-        homework_url: homework_url.trim_end_matches('/').to_owned(),
-        admin_token,
-        homework_token,
+        homework_url: p1.0.trim_end_matches('/').to_owned(),
+        admin_token: p1.1,
+        homework_token: p1.2,
         interval: Duration::from_secs(interval_secs.max(1)),
         batch_limit: batch_limit.clamp(1, 1000),
+        quality,
     })
 }
 
@@ -75,10 +108,19 @@ pub async fn run(config: RelayConfig) {
         .build()
         .unwrap_or_default();
     loop {
-        match tick(&client, &config).await {
-            Ok(delivered) if delivered > 0 => info!(delivered, "event relay tick"),
-            Ok(_) => {}
-            Err(e) => warn!(error = %e, "event relay tick failed"),
+        if !config.homework_url.is_empty() {
+            match tick(&client, &config).await {
+                Ok(delivered) if delivered > 0 => info!(delivered, "event relay tick"),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "event relay tick failed"),
+            }
+        }
+        if config.quality.is_some() {
+            match tick_quality(&client, &config).await {
+                Ok(delivered) if delivered > 0 => info!(delivered, "quality writeback relay tick"),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "quality writeback relay tick failed"),
+            }
         }
         tokio::time::sleep(config.interval).await;
     }
@@ -86,6 +128,9 @@ pub async fn run(config: RelayConfig) {
 
 /// 单轮拉取与分发，返回本轮成功投递条数。
 pub async fn tick(client: &Client, config: &RelayConfig) -> Result<usize, String> {
+    if config.homework_url.is_empty() {
+        return Ok(0);
+    }
     let url = format!("{}/api/admin/outbox", config.admin_url);
     let response = client
         .get(url)
@@ -203,6 +248,136 @@ pub async fn deliver_entry(
         .map_err(|e| format!("ack outbox {event_id}: {e}"))?;
     if !ack.status().is_success() {
         return Err(format!("ack outbox {event_id} status {}", ack.status()));
+    }
+    Ok(true)
+}
+
+/// P3 质量分回流：从 quickmark outbox 拉 `grade.updated`，按包解析逐题统计后写 examgen。
+pub async fn tick_quality(client: &Client, config: &RelayConfig) -> Result<usize, String> {
+    let q = config
+        .quality
+        .as_ref()
+        .ok_or_else(|| "quality relay not configured".to_string())?;
+    let url = format!("{}/api/exchange/outbox", q.quickmark_url);
+    let response = client
+        .get(url)
+        .bearer_auth(&q.quickmark_token)
+        .query(&[("limit", config.batch_limit)])
+        .send()
+        .await
+        .map_err(|e| format!("pull quickmark outbox: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "pull quickmark outbox status {}",
+            response.status()
+        ));
+    }
+    // quickmark 响应包在统一 ApiResponse.data 中。
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("parse quickmark outbox: {e}"))?;
+    let entries: Vec<Value> = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut delivered = 0;
+    for entry in entries {
+        match deliver_quality_entry(client, q, &entry).await {
+            Ok(true) => delivered += 1,
+            Ok(false) => {}
+            Err(e) => warn!(
+                event_id = %entry.get("eventId").and_then(|v| v.as_str()).unwrap_or("?"),
+                error = %e,
+                "quality writeback failed; will retry"
+            ),
+        }
+    }
+    Ok(delivered)
+}
+
+/// 单条 `grade.updated` 投递：解析 `record_id`（交换包 package_id）→ 拉题统计 → 写 examgen → 确认。
+pub async fn deliver_quality_entry(
+    client: &Client,
+    q: &QualityRelayConfig,
+    entry: &Value,
+) -> Result<bool, String> {
+    let event_id = entry
+        .get("eventId")
+        .and_then(|v| v.as_str())
+        .ok_or("quickmark outbox entry missing eventId")?;
+    let payload_json = entry
+        .get("payloadJson")
+        .and_then(|v| v.as_str())
+        .ok_or("quickmark outbox entry missing payloadJson")?;
+    let envelope_value: Value =
+        serde_json::from_str(payload_json).map_err(|e| format!("parse envelope: {e}"))?;
+    let envelope: EventEnvelope = serde_json::from_value(envelope_value.clone())
+        .map_err(|e| format!("decode envelope: {e}"))?;
+    if envelope.kind() != EventKind::GradeUpdated {
+        return Ok(false);
+    }
+    let EventPayload::GradeUpdated { record_id, .. } = &envelope.payload else {
+        return Ok(false);
+    };
+
+    // 契约正文只有 package_id 引用，逐题正确率/区分度从 quickmark 同步拉取。
+    let stats_url = format!(
+        "{}/api/exchange/packages/{record_id}/item-stats",
+        q.quickmark_url
+    );
+    let stats_resp = client
+        .get(stats_url)
+        .bearer_auth(&q.quickmark_token)
+        .send()
+        .await
+        .map_err(|e| format!("pull item-stats {record_id}: {e}"))?;
+    if !stats_resp.status().is_success() {
+        return Err(format!(
+            "pull item-stats {record_id} status {}",
+            stats_resp.status()
+        ));
+    }
+    let stats_body: Value = stats_resp
+        .json()
+        .await
+        .map_err(|e| format!("parse item-stats {record_id}: {e}"))?;
+    let stats: Vec<Value> = stats_body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // 若本包题目均无 examgen 引用（纯本地题），无需写题库，直接确认避免卡死队列。
+    if !stats.is_empty() {
+        let ingest_url = format!("{}/api/item-stats/ingest", q.examgen_url);
+        let ingest = client
+            .post(ingest_url)
+            .bearer_auth(&q.examgen_token)
+            .json(&json!({ "envelope": envelope_value, "stats": stats }))
+            .send()
+            .await
+            .map_err(|e| format!("post item-stats {event_id}: {e}"))?;
+        if !ingest.status().is_success() {
+            return Err(format!(
+                "post item-stats {event_id} status {}",
+                ingest.status()
+            ));
+        }
+    }
+
+    let ack_url = format!("{}/api/exchange/outbox/ack", q.quickmark_url);
+    let ack = client
+        .post(ack_url)
+        .bearer_auth(&q.quickmark_token)
+        .json(&json!({ "eventId": event_id }))
+        .send()
+        .await
+        .map_err(|e| format!("ack quickmark {event_id}: {e}"))?;
+    if !ack.status().is_success() {
+        return Err(format!("ack quickmark {event_id} status {}", ack.status()));
     }
     Ok(true)
 }
@@ -338,6 +513,7 @@ mod tests {
             homework_token: "homework-jwt".into(),
             interval: Duration::from_secs(1),
             batch_limit: 100,
+            quality: None,
         }
     }
 
@@ -394,5 +570,125 @@ mod tests {
     fn subscription_only_covers_grade_published() {
         assert!(is_subscribed(EventKind::GradePublished));
         assert!(!is_subscribed(EventKind::GradeUpdated));
+    }
+
+    #[derive(Default)]
+    struct QualityMockState {
+        ingest_count: AtomicUsize,
+        ack_count: AtomicUsize,
+        fail_ingest: bool,
+        last_ingest: std::sync::Mutex<Option<Value>>,
+    }
+
+    async fn spawn_quality_mock(fail_ingest: bool) -> (QualityRelayConfig, Arc<QualityMockState>) {
+        let env = EventEnvelope {
+            event_id: "evt-gu-pkg-1".into(),
+            schema_version: SCHEMA_VERSION,
+            occurred_at: Utc::now(),
+            actor: Actor::new("quickmark", ActorRole::Teacher, Scope::new("sch-1")),
+            payload: EventPayload::GradeUpdated {
+                school_id: "sch-1".into(),
+                class_id: "class-A".into(),
+                subject_id: "Math".into(),
+                record_id: "pkg-1".into(),
+            },
+            causes: vec![],
+        };
+        let entry = json!({
+            "eventId": env.event_id,
+            "schoolId": "sch-1",
+            "topic": "grade.updated",
+            "payloadJson": serde_json::to_string(&env).unwrap(),
+        });
+        let state = Arc::new(QualityMockState {
+            fail_ingest,
+            ..Default::default()
+        });
+        let app = Router::new()
+            .route(
+                "/api/exchange/outbox",
+                get(move || {
+                    let e = entry.clone();
+                    async move { Json(json!({ "code": 0, "data": [e], "message": "" })) }
+                }),
+            )
+            .route(
+                "/api/exchange/packages/{pkg}/item-stats",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "message": "",
+                        "data": [{
+                            "stableId": "examgen-item-1",
+                            "correctRate": 0.75,
+                            "discrimination": 0.6,
+                            "usedCount": 4,
+                            "minutes": 5
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/exchange/outbox/ack",
+                post(|State(st): State<Arc<QualityMockState>>| async move {
+                    st.ack_count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "code": 0, "data": {}, "message": "" }))
+                }),
+            )
+            .route(
+                "/api/item-stats/ingest",
+                post(
+                    |State(st): State<Arc<QualityMockState>>, Json(body): Json<Value>| async move {
+                        *st.last_ingest.lock().unwrap() = Some(body);
+                        if st.fail_ingest {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            st.ingest_count.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!("http://{addr}");
+        (
+            QualityRelayConfig {
+                quickmark_url: url.clone(),
+                examgen_url: url,
+                quickmark_token: "qm-token".into(),
+                examgen_token: "eg-token".into(),
+            },
+            state,
+        )
+    }
+
+    #[tokio::test]
+    async fn quality_writeback_delivers_grade_updated_to_examgen_and_acks() {
+        let (q, state) = spawn_quality_mock(false).await;
+        let mut cfg = base_config();
+        cfg.quality = Some(q);
+        let client = Client::new();
+        assert_eq!(tick_quality(&client, &cfg).await.unwrap(), 1);
+        assert_eq!(state.ingest_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.ack_count.load(Ordering::SeqCst), 1);
+        let body = state.last_ingest.lock().unwrap().clone().unwrap();
+        assert_eq!(body["envelope"]["eventId"], "evt-gu-pkg-1");
+        assert_eq!(body["stats"][0]["stableId"], "examgen-item-1");
+        assert!((body["stats"][0]["correctRate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn quality_writeback_failure_does_not_ack_quickmark() {
+        let (q, state) = spawn_quality_mock(true).await;
+        let mut cfg = base_config();
+        cfg.quality = Some(q);
+        let client = Client::new();
+        assert_eq!(tick_quality(&client, &cfg).await.unwrap(), 0);
+        assert_eq!(state.ack_count.load(Ordering::SeqCst), 0);
     }
 }

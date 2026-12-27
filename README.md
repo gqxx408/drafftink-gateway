@@ -42,6 +42,19 @@
 
 投递顺序：`GET /api/admin/outbox` → 按 `record_id` 调 `GET /api/admin/grades/:record_id?schoolId=...` 补分数 → `POST {homework}/api/integration/events`（携带原 `event_id`）→ 成功后才 `POST /api/admin/outbox/deliver`。失败不确认，下一轮重投；中枢按 `event_id` 幂等去重，重复投递不产生重复成绩或预警。
 
+### P3 质量分回流（quickmark → examgen）
+
+另设以下四个变量（全部配置齐全才启用该链路）：
+
+| 变量 | 说明 |
+|---|---|
+| `EVENT_RELAY_QUICKMARK_URL` | quickmark 地址，如 `http://127.0.0.1:8083` |
+| `EVENT_RELAY_EXAMGEN_URL` | examgen（sharing）地址 |
+| `EVENT_RELAY_QUICKMARK_TOKEN` | `aud=quickmark` 的 id access token，用于拉 quickmark outbox / 题统计 / ack |
+| `EVENT_RELAY_EXAMGEN_TOKEN` | `aud=sharing` 的 id access token（需写权限与对应 `schoolId` 数据域），用于调 `POST /api/item-stats/ingest` |
+
+流程：拉 quickmark `GET /api/exchange/outbox` → 过滤 `grade.updated` → 按 `record_id`（交换包 `package_id`）调 quickmark `/item-stats` 取逐题 `stableId`/正确率/区分度 → `POST {examgen}/api/item-stats/ingest`（带原 `event_id`，examgen 按 `(school_id, event_id)` 幂等写 `item_stats`）→ 成功才 `POST quickmark /api/exchange/outbox/ack`。只含无 examgen 引用的本地题时直接确认，不写题库。
+
 ## 验证
 
 ```bash
