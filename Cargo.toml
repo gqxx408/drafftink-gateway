@@ -11,8 +11,14 @@ drafftink-id = { path = "../drafftink-id" }
 admin-api = { path = "../drafftink-admin/crates/admin-api" }
 item-api = { path = "../drafftink-examgen/crates/item-api" }
 netdisk-api = { path = "../drafftink-netdisk/crates/netdisk-api" }
+# P1 薄事件分发：复用契约 EventEnvelope 与 EventKind 订阅判断。
+drafftink-contracts = { path = "../drafftink-contracts" }
 axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }

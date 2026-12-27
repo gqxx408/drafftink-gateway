@@ -20,6 +20,7 @@ dependencies = [
  "chrono",
  "drafftink-contracts",
  "drafftink-id",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -39,6 +40,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "drafftink-contracts",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",
@@ -551,9 +553,12 @@ version = "0.1.0"
 dependencies = [
  "admin-api",
  "axum",
+ "chrono",
+ "drafftink-contracts",
  "drafftink-id",
  "item-api",
  "netdisk-api",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",
@@ -583,6 +588,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "drafftink-id-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "drafftink-contracts",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1159,6 +1178,7 @@ dependencies = [
  "axum",
  "chrono",
  "drafftink-contracts",
+ "drafftink-id-client",
  "item-core",
  "item-crypto",
  "item-domain",
@@ -1437,7 +1457,7 @@ dependencies = [
  "axum",
  "chrono",
  "drafftink-contracts",
- "drafftink-id",
+ "drafftink-id-client",
  "hex",
  "netdisk-core",
  "netdisk-crypto",

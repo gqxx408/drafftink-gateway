@@ -9,6 +9,8 @@
 use std::env;
 use std::error::Error;
 
+mod relay;
+
 use axum::{routing::get, Json, Router};
 use serde_json::json;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -45,6 +47,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .merge(admin_router)
         .merge(sharing_router)
         .merge(drive_router);
+
+    // P1 薄事件分发：配置 EVENT_RELAY_HOMEWORK_URL 等三项后启动轮询，否则保持纯聚合。
+    if let Some(relay_config) = relay::from_env() {
+        tokio::spawn(relay::run(relay_config));
+    }
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "drafftink-gateway ready (id + admin + sharing + drive)");

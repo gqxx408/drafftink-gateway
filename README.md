@@ -27,6 +27,21 @@
 
 **必须显式设置**：`SHARING_L3_KEY_B64`、`NETDISK_*` 的密钥环与 Silo 配置。缺失时模块构造失败，网关 fail-fast 不启动。
 
+## P1 事件分发（薄轮询，无 broker）
+
+不引入 NATS/Kafka：设置以下三项后，网关在自身进程内启动一个定时轮询任务，把 admin 的 outbox 事件投递给订阅方（当前仅 `grade.published` → homework）：
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `EVENT_RELAY_HOMEWORK_URL` | 中枢地址，如 `http://127.0.0.1:8081`；**未设置则不启动分发** | 无 |
+| `EVENT_RELAY_ADMIN_TOKEN` | admin 受众 JWT（需 `AuditRead` 权限与对应 `schoolId` 数据域），用于拉 outbox / 成绩详情 / 确认投递 | 无 |
+| `EVENT_RELAY_HOMEWORK_TOKEN` | 中枢 Admin 角色 JWT（`sub` 须为中枢认证源中存在的管理员账号） | 无 |
+| `EVENT_RELAY_ADMIN_URL` | admin outbox 地址 | `http://127.0.0.1:8080` |
+| `EVENT_RELAY_INTERVAL_SECS` | 轮询间隔 | `5` |
+| `EVENT_RELAY_BATCH_LIMIT` | 单轮拉取上限 | `100` |
+
+投递顺序：`GET /api/admin/outbox` → 按 `record_id` 调 `GET /api/admin/grades/:record_id?schoolId=...` 补分数 → `POST {homework}/api/integration/events`（携带原 `event_id`）→ 成功后才 `POST /api/admin/outbox/deliver`。失败不确认，下一轮重投；中枢按 `event_id` 幂等去重，重复投递不产生重复成绩或预警。
+
 ## 验证
 
 ```bash
